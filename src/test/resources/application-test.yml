@@ -1,0 +1,23 @@
+# In-memory by default. Set TEST_TRANSACTION_DB_URL (plus _USERNAME / _PASSWORD) to run against an EMPTY PostgreSQL database.
+spring:
+  datasource:
+    url: ${TEST_TRANSACTION_DB_URL:jdbc:h2:mem:transactions;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;LOCK_TIMEOUT=10000}
+    username: ${TEST_TRANSACTION_DB_USERNAME:sa}
+    password: ${TEST_TRANSACTION_DB_PASSWORD:}
+  data:
+    redis:
+      port: ${TEST_REDIS_PORT:6379}
+
+jwt:
+  secret: test-only-jwt-secret-with-more-than-32-bytes
+
+internal:
+  api-key: test-only-internal-key-0123456789abcdef
+
+# Tests call the scheduled jobs themselves.
+app:
+  outbox:
+    interval: 1h
+  reconciliation:
+    interval: 1h
+    min-age: 0s

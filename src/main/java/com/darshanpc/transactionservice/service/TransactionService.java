@@ -1,164 +1,198 @@
 package com.darshanpc.transactionservice.service;
 
-import com.darshanpc.transactionservice.dto.TransactionRequest;
-import com.darshanpc.transactionservice.dto.TransactionResponse;
+import com.darshanpc.transactionservice.client.AccountClient;
+import com.darshanpc.transactionservice.client.AccountServiceUnavailableException;
+import com.darshanpc.transactionservice.client.TransferOutcome;
+import com.darshanpc.transactionservice.dto.*;
+import com.darshanpc.transactionservice.exception.ApiException;
 import com.darshanpc.transactionservice.model.Transaction;
 import com.darshanpc.transactionservice.model.TransactionStatus;
+import com.darshanpc.transactionservice.model.TransactionType;
 import com.darshanpc.transactionservice.repository.TransactionRepository;
-import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.client.RestTemplate;
 
-import java.time.LocalDateTime;
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
+/**
+ * Payment lifecycle: save PENDING, ask account-service to move the money, save the outcome.
+ * If the outcome is unknown the payment stays PENDING and ReconciliationJob finishes it.
+ */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class TransactionService {
     private final TransactionRepository transactionRepository;
-    private final KafkaTemplate<String, Object> kafkaTemplate;
-    private final RestTemplate restTemplate;
-    private final RedisTemplate<String, Object> redisTemplate;
-    private final DistributedLockService distributedLockService;
+    private final TransactionStore transactionStore;
+    private final AccountClient accountClient;
+    private final DistributedLockService lockService;
+    private final IdempotencyCache idempotencyCache;
 
-    private static final String ACCOUNT_SERVICE_URL = "http://localhost:8081/api/accounts";
-    private static final String TOPIC = "payment-events";
-    private static final String IDEMPOTENCY_PREFIX = "idempotency:";
-    private static final long IDEMPOTENCY_TTL_HOURS = 24;
-
-    @Transactional(noRollbackFor = RuntimeException.class)
-    public TransactionResponse processPayment(TransactionRequest request){
-
-//        Idempotency Check : same key returns existing Transaction
-        String redisKey = IDEMPOTENCY_PREFIX + request.getIdempotencyKey();
-        Object cached = redisTemplate.opsForValue().get(redisKey);
-        if (cached != null){
-            log.info("Duplicate request detected in Redis for key: {}", request.getIdempotencyKey());
-            Transaction existing = transactionRepository
-                    .findByIdempotencyKey(request.getIdempotencyKey())
-                    .orElseThrow(() -> new RuntimeException("Transaction not found"));
-            return mapToResponse(existing);
+    public PaymentResult processPayment(UUID callerAccountId, TransactionRequest request) {
+        if (!request.getSenderId().equals(callerAccountId)) {
+            throw ApiException.forbidden("NOT_ACCOUNT_OWNER", "You can only send money from your own account");
+        }
+        if (request.getSenderId().equals(request.getReceiverId())) {
+            throw ApiException.badRequest("SAME_ACCOUNT", "Sender and receiver must be different");
         }
 
-        if(transactionRepository.existsByIdempotencyKey(request.getIdempotencyKey())){
-            log.info("Duplicate request detected in DB for key: {}", request.getIdempotencyKey());
-            Transaction existing = transactionRepository
-                    .findByIdempotencyKey(request.getIdempotencyKey())
-                    .orElseThrow(() -> new RuntimeException("Transection not found"));
-            redisTemplate.opsForValue().set(
-                    redisKey,
-                    existing.getId().toString(),
-                    IDEMPOTENCY_TTL_HOURS,
-                    TimeUnit.HOURS
-            );
-            return mapToResponse(existing);
+        Optional<Transaction> finished = findExisting(request).filter(t -> !t.isPending());
+        if (finished.isPresent()) {
+            return result(finished.get(), true);
         }
 
-//        Save Transection as PENDING
-        Transaction transaction = Transaction.builder()
-                .senderId(request.getSenderId())
-                .receiverId(request.getReceiverId())
-                .amount(request.getAmount())
-                .idempotencyKey(request.getIdempotencyKey())
-                .status(TransactionStatus.PENDING)
-                .build();
-        transactionRepository.save(transaction);
+        return withSenderLock(request.getSenderId(), () -> {
+            Optional<Transaction> existing = findExisting(request);
+            Transaction transaction = existing.orElseGet(() -> createPayment(request));
+            return result(settle(transaction), existing.isPresent());
+        });
+    }
 
-        boolean lockAcquired = distributedLockService.acquireLock(request.getSenderId());
-        if(!lockAcquired){
-            transaction.setStatus(TransactionStatus.FAILED);
-            transactionRepository.save(transaction);
-            throw new RuntimeException("Payment already in progress for this account. Please try again");
+    /** Sends the full amount back. Only the person who received the payment can do this, and only once. */
+    public PaymentResult refund(UUID callerAccountId, UUID paymentId) {
+        Transaction payment = findVisible(callerAccountId, paymentId);
+        if (!payment.getReceiverId().equals(callerAccountId)) {
+            throw ApiException.forbidden("NOT_PAYMENT_RECEIVER", "Only the receiver can refund a payment");
+        }
+        if (payment.getType() != TransactionType.PAYMENT) {
+            throw ApiException.conflict("NOT_REFUNDABLE", "A refund cannot be refunded");
         }
 
+        return withSenderLock(callerAccountId, () -> {
+            List<Transaction> attempts = transactionRepository.findByRefundOfOrderByCreatedAt(paymentId);
+            Optional<Transaction> active = attempts.stream()
+                    .filter(t -> t.getStatus() != TransactionStatus.FAILED)
+                    .findFirst();
+            Transaction refund = active.orElseGet(() -> transactionStore.create(Transaction.builder()
+                    .type(TransactionType.REFUND)
+                    .refundOf(paymentId)
+                    .senderId(payment.getReceiverId())
+                    .receiverId(payment.getSenderId())
+                    .amount(payment.getAmount())
+                    // Unique, so even without the lock two refunds could not both be created.
+                    .idempotencyKey("refund:" + paymentId + ":" + attempts.size())
+                    .build()));
+            return result(settle(refund), active.isPresent());
+        });
+    }
+
+    /** Drives a PENDING transaction to its outcome. Safe to repeat and to run concurrently. */
+    public Transaction settle(Transaction transaction) {
+        if (!transaction.isPending()) {
+            return transaction;
+        }
+        TransferOutcome outcome;
         try {
-//            Debit Sender
-            restTemplate.postForObject(
-                    ACCOUNT_SERVICE_URL + "/" + request.getSenderId() + "/withdraw?amount=" + request.getAmount(),
-                    null,
-                    Object.class
-            );
-
-//            Credit Receiver
-            restTemplate.postForObject(
-                    ACCOUNT_SERVICE_URL + "/" + request.getReceiverId() + "/deposit?amount=" + request.getAmount(),
-                    null,
-                    Object.class
-            );
-
-//            Mark SUCCESS
-            transaction.setStatus(TransactionStatus.SUCCESS);
-            transaction.setUpdatedAt(LocalDateTime.now());
-            transactionRepository.save(transaction);
-            redisTemplate.opsForValue().set(
-                    redisKey,
-                    transaction.getId().toString(),
-                    IDEMPOTENCY_TTL_HOURS,
-                    TimeUnit.HOURS
-            );
-
-//          Fetch emails
-            AccountResponse sender = restTemplate.getForObject(
-                    ACCOUNT_SERVICE_URL + "/" + request.getSenderId(), AccountResponse.class);
-            AccountResponse receiver = restTemplate.getForObject(
-                    ACCOUNT_SERVICE_URL + "/" + request.getReceiverId(), AccountResponse.class);
-
-//          Publish to Kafka
-            java.util.Map<String, Object> event = new java.util.HashMap<>();
-            event.put("id", transaction.getId());
-            event.put("senderId", transaction.getSenderId());
-            event.put("receiverId", transaction.getReceiverId());
-            event.put("senderEmail", sender != null ? sender.getEmail() : "unknown@payment.com");
-            event.put("receiverEmail", receiver != null ? receiver.getEmail() : "unknown@payment.com");
-            event.put("amount", transaction.getAmount());
-            event.put("status", transaction.getStatus().toString());
-            event.put("idempotencyKey", transaction.getIdempotencyKey());
-            kafkaTemplate.send(TOPIC, transaction.getId().toString(), event);
-            log.info("Payment successful: {}", transaction.getId());
-
-        } catch (Exception e){
-            transaction.setStatus(TransactionStatus.FAILED);
-            transaction.setUpdatedAt(LocalDateTime.now());
-            transactionRepository.save(transaction);
-            log.error("Payment Failed", e);
-            throw new RuntimeException("Payment Failed: " + e.getMessage());
-        } finally {
-            distributedLockService.releaseLock(request.getSenderId());
+            outcome = accountClient.transfer(transaction);
+        } catch (AccountServiceUnavailableException e) {
+            log.warn("Transaction {} stays PENDING: {} ({})", transaction.getId(), e.getMessage(),
+                    e.getCause() != null ? e.getCause().getClass().getSimpleName() : "no cause");
+            return transaction;
         }
-
-        return mapToResponse(transaction);
+        Transaction settled = transactionStore.finalise(transaction, outcome);
+        idempotencyCache.remember(settled.getIdempotencyKey(), settled.getId());
+        log.info("Transaction {} is {}", settled.getId(), settled.getStatus());
+        return settled;
     }
 
-    public TransactionResponse getTransaction(UUID id){
-        Transaction transaction = transactionRepository.findById(id)
-                .orElseThrow(() -> new RuntimeException("Transaction not found: " + id));
-        return mapToResponse(transaction);
+    public TransactionResponse getTransaction(UUID callerAccountId, UUID id) {
+        return TransactionResponse.from(findVisible(callerAccountId, id));
     }
 
-    private TransactionResponse mapToResponse(Transaction transaction) {
-        TransactionResponse response = new TransactionResponse();
-        response.setId(transaction.getId());
-        response.setSenderId(transaction.getSenderId());
-        response.setReceiverId(transaction.getReceiverId());
-        response.setAmount(transaction.getAmount());
-        response.setStatus(transaction.getStatus());
-        response.setIdempotencyKey(transaction.getIdempotencyKey());
-        response.setCreatedAt(transaction.getCreatedAt());
-        return response;
+    public PageResponse<TransactionResponse> getHistory(UUID accountId, Direction direction,
+                                                        TransactionStatus status, int page, int size) {
+        List<TransactionStatus> statuses = status != null ? List.of(status) : List.of(TransactionStatus.values());
+        PageRequest pageRequest = PageRequest.of(page, size,
+                Sort.by(Sort.Direction.DESC, "createdAt").and(Sort.by("id")));
+        return PageResponse.from(transactionRepository.findHistory(accountId,
+                direction != Direction.RECEIVED, direction != Direction.SENT, statuses, pageRequest)
+                .map(TransactionResponse::from));
     }
 
-    @Data
-    private static class AccountResponse {
-        private UUID id;
-        private String email;
-        private String name;
-        private java.math.BigDecimal balance;
+    public TransactionSummary getSummary(UUID accountId) {
+        LocalDate firstDay = LocalDate.now().minusDays(6);
+        TransactionRepository.Totals totals = transactionRepository.findTotals(accountId);
+        Map<LocalDate, BigDecimal> volumes = transactionRepository
+                .findDailyVolume(accountId, firstDay.atStartOfDay()).stream()
+                .collect(Collectors.toMap(TransactionRepository.DailyVolume::getDay,
+                        TransactionRepository.DailyVolume::getVolume));
+        List<TransactionSummary.Day> days = IntStream.range(0, 7)
+                .mapToObj(firstDay::plusDays)
+                .map(day -> new TransactionSummary.Day(day, volumes.getOrDefault(day, BigDecimal.ZERO)))
+                .toList();
+        return new TransactionSummary(totals.getTotalSent(), totals.getTotalReceived(), totals.getSuccessful(),
+                transactionRepository.countBySenderIdAndStatus(accountId, TransactionStatus.FAILED), days);
     }
+
+    private Transaction createPayment(TransactionRequest request) {
+        try {
+            return transactionStore.create(Transaction.builder()
+                    .senderId(request.getSenderId())
+                    .receiverId(request.getReceiverId())
+                    .amount(request.getAmount())
+                    .idempotencyKey(request.getIdempotencyKey())
+                    .build());
+        } catch (DataIntegrityViolationException e) {
+            // Another request stored the same key first.
+            return findExisting(request).orElseThrow(() -> e);
+        }
+    }
+
+    /** Finds the payment already made with this key, and rejects the key if it belongs to a different payment. */
+    private Optional<Transaction> findExisting(TransactionRequest request) {
+        String key = request.getIdempotencyKey();
+        Optional<Transaction> existing = idempotencyCache.find(key)
+                .flatMap(transactionRepository::findById)
+                .or(() -> transactionRepository.findByIdempotencyKey(key));
+        existing.ifPresent(t -> {
+            boolean samePayment = t.getSenderId().equals(request.getSenderId())
+                    && t.getReceiverId().equals(request.getReceiverId())
+                    && t.getAmount().compareTo(request.getAmount()) == 0;
+            if (!samePayment) {
+                throw ApiException.conflict("IDEMPOTENCY_KEY_REUSED",
+                        "This idempotency key was already used for a different payment");
+            }
+        });
+        return existing;
+    }
+
+    /** Transactions of other people are reported as missing, so ids cannot be probed. */
+    private Transaction findVisible(UUID callerAccountId, UUID id) {
+        return transactionRepository.findById(id)
+                .filter(t -> t.isVisibleTo(callerAccountId))
+                .orElseThrow(ApiException::transactionNotFound);
+    }
+
+    private PaymentResult withSenderLock(UUID senderId, Supplier<PaymentResult> action) {
+        String token = lockService.acquireLock(senderId).orElseThrow(() -> ApiException.conflict(
+                "PAYMENT_IN_PROGRESS",
+                "Another payment is already in progress for this account. Retry with the same idempotency key"));
+        try {
+            return action.get();
+        } finally {
+            lockService.releaseLock(senderId, token);
+        }
+    }
+
+    private PaymentResult result(Transaction transaction, boolean replayed) {
+        if (transaction.getStatus() == TransactionStatus.FAILED) {
+            throw ApiException.declined(
+                    transaction.getFailureReason() != null ? transaction.getFailureReason() : "PAYMENT_FAILED");
+        }
+        return new PaymentResult(TransactionResponse.from(transaction), replayed);
+    }
+
+    public enum Direction { ALL, SENT, RECEIVED }
 }

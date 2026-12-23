@@ -1,246 +1,78 @@
 # Transaction Service
 
-Part of the [Distributed Payment Processing System](https://github.com/darshanPC25/payment-processing-system).
+Part of **darshanPay**. Processes payments and refunds, keeps the transaction history and publishes payment events. Runs on port **8082**.
 
-The Transaction Service is the core of the payment platform. It handles all money movements between accounts with production-grade reliability — idempotency guarantees, distributed locking to prevent double spending, atomic debit/credit operations, and event-driven notifications via Kafka.
+To run the whole system, use the start script in [payment-processing-system](https://github.com/darshanPC25/payment-processing-system).
 
----
+## API
 
-## Table of Contents
+Send the `Authorization: Bearer <token>` issued by account-service. Errors use the same JSON shape as account-service.
 
-- [Responsibilities](#responsibilities)
-- [Architecture](#architecture)
-- [Tech Stack](#tech-stack)
-- [Project Structure](#project-structure)
-- [Payment Processing Pipeline](#payment-processing-pipeline)
-- [API Reference](#api-reference)
-- [Core Engineering Concepts](#core-engineering-concepts)
-- [Running Locally](#running-locally)
-- [Environment Variables](#environment-variables)
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/api/transactions` | `{ senderId, receiverId, amount, idempotencyKey }`. `senderId` must be your own account |
+| GET | `/api/transactions` | Your history, newest first. `page`, `size` (max 100), `status`, `direction` (`ALL`, `SENT`, `RECEIVED`) |
+| GET | `/api/transactions/summary` | Totals, and daily volume for the last 7 days |
+| GET | `/api/transactions/{id}` | The sender can always see it; the receiver only once it succeeds. Otherwise 404 |
+| POST | `/api/transactions/{id}/refund` | Receiver only. Returns the full amount, once |
+| GET | `/health` | Public. 503 if the database is unreachable |
 
----
+Answers to a payment or refund:
 
-## Responsibilities
-
-- Process payments between two accounts atomically
-- Enforce idempotency — same payment request never processes twice
-- Prevent double spending using Redis distributed locks
-- Persist all transaction records with full status tracking (PENDING → SUCCESS / FAILED)
-- Publish payment events to Kafka after successful transactions
-- Communicate with Account Service for balance operations
-
----
-
-## Architecture
-
-![Transaction Service LLD](https://github.com/darshanPC25/payment-processing-system/blob/main/docs/LLD-transection-service.png)
-
-```
-Payment Request
-  └── JWT Filter
-        └── Idempotency Check (Redis → Postgres fallback)
-              └── Distributed Lock (Redis)
-                    ├── Debit Sender (Account Service REST call)
-                    ├── Credit Receiver (Account Service REST call)
-                    ├── Save Transaction (SUCCESS)
-                    ├── Cache Idempotency Key (Redis, TTL 24h)
-                    ├── Publish Event (Kafka)
-                    └── Release Lock (finally block)
-```
-
----
-
-## Tech Stack
-
-| Layer | Technology |
+| Status | Meaning |
 |---|---|
-| Language | Java 17 |
-| Framework | Spring Boot 4.x |
-| Database | PostgreSQL |
-| Cache | Redis |
-| Message Broker | Apache Kafka |
-| Authentication | JWT (jjwt 0.11.5) |
-| HTTP Client | RestTemplate |
-| Build | Maven |
+| 201 | Completed |
+| 200 | Already completed by an earlier request; nothing moved again |
+| 202 | `PENDING`: the outcome is not known yet and will be settled automatically |
+| 409 | `PAYMENT_IN_PROGRESS` (retry with the same key) or `IDEMPOTENCY_KEY_REUSED` |
+| 422 | Declined, for example `INSUFFICIENT_BALANCE`. Final for this key; no money moved |
+| 503 | Redis is down. Nothing was charged; retry with the same key |
 
----
+## How a payment works
 
-## Project Structure
+1. Look for a finished payment with the same key (Redis first, then PostgreSQL).
+2. Take the sender's Redis lock.
+3. Save the transaction as `PENDING`.
+4. Ask account-service to move the money, using the transaction id as the reference.
+5. Save `SUCCESS` or `FAILED`. On success, the event is stored in the same commit (`outbox_events`).
+6. A background job sends stored events to Kafka topic `payment-events`.
 
-```
-src/main/java/com/darshanpc/transactionservice/
-├── controller/
-│   └── TransactionController.java     ← payment endpoints
-├── dto/
-│   ├── TransactionRequest.java
-│   └── TransactionResponse.java
-├── model/
-│   ├── Transaction.java               ← transaction entity
-│   └── TransactionStatus.java         ← PENDING / SUCCESS / FAILED
-├── repository/
-│   └── TransactionRepository.java
-├── security/
-│   ├── JwtService.java                ← token validation
-│   ├── JwtAuthFilter.java             ← request filter
-│   └── SecurityConfig.java
-├── config/
-│   ├── RedisConfig.java               ← Redis template configuration
-│   └── RestTemplateConfig.java        ← HTTP client bean
-└── service/
-    ├── TransactionService.java        ← core payment logic
-    └── DistributedLockService.java    ← Redis lock acquire/release
-```
+What happens when something breaks:
 
----
-
-## Payment Processing Pipeline
-
-Every payment request goes through this exact sequence:
-
-```
-1.  Validate JWT token
-2.  Check Redis for idempotency key  →  if HIT: return existing transaction
-3.  Check Postgres for idempotency key  →  if HIT: cache in Redis, return
-4.  Save transaction as PENDING in Postgres
-5.  Acquire Redis distributed lock on sender ID
-6.  If lock fails: mark FAILED, throw error
-7.  Call Account Service: withdraw from sender
-8.  Call Account Service: deposit to receiver
-9.  Mark transaction SUCCESS in Postgres
-10. Cache idempotency key in Redis (TTL 24 hours)
-11. Fetch sender and receiver emails from Account Service
-12. Publish payment event to Kafka topic
-13. Release Redis lock (always in finally block)
-14. Return transaction response
-```
-
-If any step from 7–12 throws an exception:
-- Transaction is marked `FAILED` in Postgres
-- Redis lock is released
-- Error is propagated to the client
-
----
-
-## API Reference
-
-All endpoints require:
-```
-Authorization: Bearer <jwt-token>
-```
-
-#### Process Payment
-```
-POST /api/transactions
-```
-
-**Request:**
-```json
-{
-  "senderId": "uuid-of-sender",
-  "receiverId": "uuid-of-receiver",
-  "amount": 500.00,
-  "idempotencyKey": "unique-request-id"
-}
-```
-
-**Response:** `201 Created`
-```json
-{
-  "id": "uuid",
-  "senderId": "uuid",
-  "receiverId": "uuid",
-  "amount": 500.00,
-  "status": "SUCCESS",
-  "idempotencyKey": "unique-request-id",
-  "createdAt": "2024-01-01T00:00:00"
-}
-```
-
-**Error responses:**
-
-| Status | Reason |
+| Failure | Result |
 |---|---|
-| `400` | Insufficient balance |
-| `400` | Payment already in progress (lock not acquired) |
-| `401` | Missing or invalid JWT token |
+| account-service is down or times out | Stays `PENDING`. The reconciliation job retries it (every 15s, once it is 30s old). Repeating the request is safe because the reference is the same |
+| This service crashes mid-payment | Same: the reconciliation job finishes it |
+| Kafka is down | Payments still work. Events wait in the database and are sent later |
+| Redis is down | New payments are refused with 503 |
 
-#### Get Transaction
-```
-GET /api/transactions/{id}
-```
+The debit and credit used to be two separate calls. They are now one atomic call, so a payment can no longer be debited without being credited, and no compensation step is needed. The LLD diagram in payment-processing-system still shows the older design.
 
----
+## Configuration
 
-## Core Engineering Concepts
+Read from environment variables, `.env` in this folder, or `../payment-processing-system/.env`.
 
-### Idempotency
-The `idempotencyKey` is a client-provided unique identifier for each payment attempt. The system checks Redis first (O(1)) — if found, the existing transaction is returned immediately without touching Postgres or processing any payment. If Redis misses (restart, TTL expiry), Postgres is checked as a reliable fallback. On successful processing, the key is cached in Redis with a 24-hour TTL.
+| Variable | Default |
+|---|---|
+| `TRANSACTION_DB_URL` | `jdbc:postgresql://localhost:5435/transaction_db?options=-c%20TimeZone%3DUTC` |
+| `TRANSACTION_DB_USERNAME`, `TRANSACTION_DB_PASSWORD` | required |
+| `JWT_SECRET` | required, same as account-service |
+| `INTERNAL_API_KEY` | required, same as account-service |
+| `ACCOUNT_SERVICE_URL` | `http://localhost:8081` |
+| `REDIS_HOST`, `REDIS_PORT` | `localhost`, `6379` |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` (comma-separated) |
+| `TRANSACTION_SERVICE_PORT` | `8082` |
 
-This guarantees that retried requests due to network timeouts, client bugs, or user double-clicks never result in duplicate charges.
+Flyway runs `src/main/resources/db/migration` at startup. Existing databases are adopted with their data.
 
-### Distributed Locking
-Before processing any payment, a Redis lock is acquired on the sender's account ID using `SETNX` (set if not exists) with a 30-second TTL. This ensures only one payment request per sender processes at a time — preventing the race condition where two concurrent requests both read the same balance and both pass the funds check.
+## Run and test
 
-The lock is always released in a `finally` block regardless of whether the payment succeeds or fails.
-
-### Fault Tolerance
-The `@Transactional(noRollbackFor = RuntimeException.class)` annotation ensures that when a payment fails midway (e.g., Account Service is down after debit but before credit), the `FAILED` status is persisted to the database. This gives full visibility into partial failures and prevents silent data loss.
-
----
-
-## Running Locally
-
-### Prerequisites
-- Java 17+
-- Maven
-- Docker (for PostgreSQL, Redis, Kafka)
-- Account Service running on port 8081
-
-### 1. Start infrastructure
-
-From the parent repo:
-```bash
-docker-compose up -d postgres-transaction redis kafka zookeeper
-```
-
-### 2. Configure environment
-
-Create a `.env` file in the project root:
-```env
-DB_URL=jdbc:postgresql://localhost:5435/transaction_db
-DB_USERNAME=admin
-DB_PASSWORD=admin123
-```
-
-### 3. Run the service
+Needs Java 17+.
 
 ```bash
-mvn spring-boot:run
+./mvnw spring-boot:run     # Windows: .\mvnw.cmd spring-boot:run
+./mvnw test                # H2 and an embedded Kafka broker, no setup needed
 ```
 
-Service starts on `http://localhost:8082`
-
----
-
-## Environment Variables
-
-| Variable | Description |
-|---|---|
-| `DB_URL` | PostgreSQL JDBC URL |
-| `DB_USERNAME` | Database username |
-| `DB_PASSWORD` | Database password |
-| `jwt.secret` | JWT signing secret — must match Account Service |
-| `jwt.expiration` | Token expiry in ms |
-
----
-
-## Part of
-
-This service is part of the **Distributed Payment Processing System**.
-
-| Service | Repo |
-|---|---|
-| Account Service | [payment-processing-account-service](https://github.com/darshanPC25/payment-processing-account-service) |
-| Transaction Service | You are here |
-| Notification Service | [payment-processing-notification-service](https://github.com/darshanPC25/payment-processing-notification-service) |
-| System Overview | [payment-processing-system](https://github.com/darshanPC25/payment-processing-system) |
+Set `TEST_REDIS_PORT` to include the Redis lock test. Set `TEST_TRANSACTION_DB_URL`, `TEST_TRANSACTION_DB_USERNAME` and `TEST_TRANSACTION_DB_PASSWORD` to test on an **empty** PostgreSQL database.

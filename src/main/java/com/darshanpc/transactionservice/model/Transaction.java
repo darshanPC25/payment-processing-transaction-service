@@ -2,12 +2,9 @@ package com.darshanpc.transactionservice.model;
 
 import jakarta.persistence.*;
 import lombok.*;
-import org.hibernate.validator.constraints.UniqueElements;
-import org.springframework.cglib.core.Local;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.Locale;
 import java.util.UUID;
 
 @Data
@@ -23,7 +20,7 @@ public class Transaction {
     private UUID id;
 
     @Column(nullable = false)
-    private  UUID senderId;
+    private UUID senderId;
 
     @Column(nullable = false)
     private UUID receiverId;
@@ -32,9 +29,20 @@ public class Transaction {
     private BigDecimal amount;
 
     @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 20)
+    @Builder.Default
+    private TransactionType type = TransactionType.PAYMENT;
+
+    /** The payment this transaction refunds; null for payments. */
+    private UUID refundOf;
+
+    @Enumerated(EnumType.STRING)
     @Column(nullable = false)
     @Builder.Default
     private TransactionStatus status = TransactionStatus.PENDING;
+
+    @Column(length = 50)
+    private String failureReason;
 
     @Column(unique = true, nullable = false)
     private String idempotencyKey;
@@ -47,4 +55,13 @@ public class Transaction {
     @Builder.Default
     private LocalDateTime updatedAt = LocalDateTime.now();
 
+    public boolean isPending() {
+        return status == TransactionStatus.PENDING;
+    }
+
+    /** The receiver only sees money that arrived, never the sender's pending or declined attempts. */
+    public boolean isVisibleTo(UUID accountId) {
+        return senderId.equals(accountId)
+                || (receiverId.equals(accountId) && status == TransactionStatus.SUCCESS);
+    }
 }

@@ -2,34 +2,69 @@ spring:
   application:
     name: transaction-service
 
+  # Shared local settings; real environment variables take priority over these files.
+  config:
+    import:
+      - optional:file:payment-processing-system/.env[.properties] # when an IDE runs from the parent folder
+      - optional:file:../payment-processing-system/.env[.properties]
+      - optional:file:.env[.properties]
+
   datasource:
-    url: jdbc:postgresql://localhost:5435/transaction_db?options=-c%20TimeZone%3DUTC
-    username: admin
-    password: admin123
-    driver-class-name: org.postgresql.Driver
+    url: ${TRANSACTION_DB_URL:jdbc:postgresql://localhost:5435/transaction_db?options=-c%20TimeZone%3DUTC}
+    username: ${TRANSACTION_DB_USERNAME}
+    password: ${TRANSACTION_DB_PASSWORD}
 
   jpa:
+    open-in-view: false
     hibernate:
-      ddl-auto: update
-    show-sql: false
-    properties:
-      hibernate:
-        format_sql: true
+      ddl-auto: validate # the schema is owned by the Flyway migrations in db/migration
 
   kafka:
-    bootstrap-servers: localhost:9092
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     producer:
+      acks: all
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
-      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 10000
+    admin:
+      properties: # start quickly even when Kafka is down
+        request.timeout.ms: 4000
+        default.api.timeout.ms: 5000
 
   data:
     redis:
-      host: localhost
-      port: 6379
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      connect-timeout: 2s
+      timeout: 2s
+
+  task:
+    scheduling:
+      pool:
+        size: 2 # so a slow Kafka broker cannot hold up reconciliation
 
 jwt:
-  secret: 3c?E[21L]$wTubCcQW),U_aS4<04kR;:T99)UL?I^4k
-  expiration: 86400000
+  secret: ${JWT_SECRET} # must match account-service
+
+internal:
+  api-key: ${INTERNAL_API_KEY} # must match account-service
+
+account-service:
+  url: ${ACCOUNT_SERVICE_URL:http://localhost:8081}
+  connect-timeout: 2s
+  read-timeout: 5s
+
+app:
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
+  outbox:
+    interval: 1s
+  reconciliation:
+    interval: 15s
+    min-age: 30s # leaves in-flight requests alone
 
 server:
-  port: 8082
+  port: ${TRANSACTION_SERVICE_PORT:8082}
