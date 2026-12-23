@@ -4,6 +4,24 @@ Part of **darshanPay**. Processes payments and refunds, keeps the transaction hi
 
 To run the whole system, use the start script in [payment-processing-system](https://github.com/darshanPC25/payment-processing-system).
 
+## In the app
+
+This service has no pages of its own. It is behind these parts of the [darshanPay app](https://github.com/darshanPC25/payment-processing-frontend). The names and amounts are demo data.
+
+**Paying someone** uses `POST /api/transactions`:
+
+| Before sending | After sending |
+|---|---|
+| ![Review page: Send ₹770.00 to Ravi Kumar?](docs/screenshots/send-review.png) | ![Confirmation: Sent to Ravi Kumar](docs/screenshots/send-done.png) |
+
+**Activity** uses `GET /api/transactions`. The declined payment is a `FAILED` transaction, and no money moved.
+
+![Activity page with money in and money out columns, including one declined payment](docs/screenshots/activity.png)
+
+**Receipts and refunds** use `GET /api/transactions/{id}` and `POST /api/transactions/{id}/refund`:
+
+![Receipt for ₹770.00 received, with Download, Print and Refund buttons](docs/screenshots/receipt.png)
+
 ## API
 
 Send the `Authorization: Bearer <token>` issued by account-service. Errors use the same JSON shape as account-service.
